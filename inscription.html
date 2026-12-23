@@ -119,6 +119,9 @@ input{width:100%;padding:12px 14px;border-radius:12px;border:1px solid rgba(123,
         var target = ownUrl;
         try {
           var u = new URL(ownUrl);
+          if (u.origin===location.origin && (u.pathname==='/' || u.pathname==='/inscription.html' || u.pathname==='/inscription') && u.searchParams.has('product')) {
+            pay.removeAttribute('href');pay.textContent='Lien de paiement à configurer';return;
+          }
           if (ref) u.searchParams.set('ref', ref);
           if (product) u.searchParams.set('product', product);
           target = u.toString();

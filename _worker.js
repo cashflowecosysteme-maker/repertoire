@@ -209,21 +209,19 @@ async function verifyPassword(password, salt, hash) {
 
 
 // ───────────── MARKETPLACE PRODUITS (D1) ─────────────
+async function merchantAccount(request, env, body = {}) {
+  const session = await sessionFromRequest(request, env, body);
+  if (!session || !env.DB || session.role !== 'admin') return null;
+  return await env.DB.prepare("SELECT id, role, affiliate_code FROM users WHERE id = ? AND role = 'admin'").bind(session.userId || session.id || '').first();
+}
+
 async function handleListProducts(request, env) {
-  if (env.DB) await ensureMarketplaceBillingColumns(env);
+  const seller = await merchantAccount(request, env, {token:new URL(request.url).searchParams.get('token') || ''});
+  if (!seller) return await handlePublicRepertoire(request, env);
+  await ensureMarketplaceBillingColumns(env);
   await ensureMarketplacePromoColumns(env);
-  if (!env.DB) return json({ products: [] });
-  try {
-    await ensureSchema(env);
-    const { results } = await env.DB.prepare(
-      `SELECT id, title, description_short, price, price_monthly, billing_type, status, image_url, promo_code, commission_n1, commission_n2, commission_n3, seller_id, join_type, join_url, created_at
-       FROM marketplace_products ORDER BY created_at DESC LIMIT 200`
-    ).all();
-    return json({ products: results || [] });
-  } catch (e) {
-    console.error('list products', e);
-    return json({ products: [], error: String(e.message || e) });
-  }
+  const r = await env.DB.prepare(`SELECT id,title,description_short,price,price_monthly,billing_type,status,image_url,affiliate_link,promo_code,promo_guide,commission_n1,commission_n2,commission_n3,seller_id,join_type,join_url,created_at FROM marketplace_products WHERE seller_id = ? ORDER BY created_at DESC LIMIT 200`).bind(seller.id).all();
+  return json({products:r.results || []});
 }
 
 
@@ -262,17 +260,20 @@ async function handleUpdateProduct(request, env) {
   if (typeof ensureMarketplaceBillingColumns === 'function') await ensureMarketplaceBillingColumns(env);
   await ensureMarketplacePromoColumns(env);
   const body = await request.json().catch(() => ({}));
+  const seller = await merchantAccount(request, env, body);
+  if (!seller) return json({error:'Accès réservé au commerçant.'},403);
   const id = (body.id || '').trim();
   if (!id) return json({ error: 'Id requis.' }, 400);
   try {
     const row = await env.DB.prepare('SELECT id, seller_id FROM marketplace_products WHERE id = ?').bind(id).first();
     if (!row) return json({ error: 'Produit introuvable.' }, 404);
-    if (isSuperAdminProduct(row)) {
+    if (row.seller_id !== seller.id || isSuperAdminProduct(row)) {
       return json({ error: 'Ce produit appartient au Super Admin. Modification réservée au Super Admin Univers.' }, 403);
     }
     const rates=[1,2,3].map(n=>{const raw=body['commission_n'+n]??body['n'+n];return raw==null?null:Number(raw)});
     if(rates.some(v=>v!==null&&(!Number.isFinite(v)||v<0||v>100)))return json({error:'Chaque commission doit être comprise entre 0 et 100.'},400);
-    const status = body.status != null ? String(body.status) : null;
+    if (body.status != null && !['draft','archived'].includes(body.status)) return json({error:'Publication réservée au Super Admin.'},403);
+    const status = body.status === 'archived' ? 'archived' : 'draft';
     await env.DB.prepare(
       `UPDATE marketplace_products SET
         title = COALESCE(?, title),
@@ -291,7 +292,7 @@ async function handleUpdateProduct(request, env) {
         join_type = COALESCE(?, join_type),
         status = COALESCE(?, status),
         updated_at = datetime('now')
-       WHERE id = ?`
+       WHERE id = ? AND seller_id = ?`
     ).bind(
       body.title || null,
       body.description || body.description_short || null,
@@ -306,7 +307,7 @@ async function handleUpdateProduct(request, env) {
       (body.join_url || body.joinUrl || '').trim() || null,
       (body.join_type || body.joinType) || null,
       status,
-      id
+      id, seller.id
     ).run();
     return json({ success: true, id, status });
   } catch (e) {
@@ -318,15 +319,17 @@ async function handleUpdateProduct(request, env) {
 async function handleDeleteProduct(request, env) {
   if (!env.DB) return json({ error: 'DB absente' }, 500);
   const body = await request.json().catch(() => ({}));
+  const seller = await merchantAccount(request, env, body);
+  if (!seller) return json({error:'Accès réservé au commerçant.'},403);
   const id = (body.id || '').trim();
   if (!id) return json({ error: 'Id requis.' }, 400);
   try {
     const row = await env.DB.prepare('SELECT id, seller_id FROM marketplace_products WHERE id = ?').bind(id).first();
     if (!row) return json({ error: 'Produit introuvable.' }, 404);
-    if (isSuperAdminProduct(row)) {
+    if (row.seller_id !== seller.id || isSuperAdminProduct(row)) {
       return json({ error: 'Ce produit appartient au Super Admin. Suppression réservée au Super Admin Univers.' }, 403);
     }
-    await env.DB.prepare('DELETE FROM marketplace_products WHERE id = ?').bind(id).run();
+    await env.DB.prepare("UPDATE marketplace_products SET status = 'archived', updated_at = datetime('now') WHERE id = ? AND seller_id = ?").bind(id,seller.id).run();
     return json({ success: true });
   } catch (e) {
     return json({ error: String(e.message || e) }, 500);
@@ -339,19 +342,14 @@ async function handleCreateProduct(request, env) {
   await ensureMarketplacePromoColumns(env);
   if (!env.DB) return json({ error: 'Base non configurée.' }, 500);
   const body = await request.json().catch(() => ({}));
-  const token = body.token || request.headers.get('X-Cercle-Token');
-  let sellerId = null;
-  if (token) {
-    const raw = await env.CASHFLOW_KV.get('session:' + token);
-    if (raw) {
-      try { sellerId = JSON.parse(raw).userId || null; } catch (_) {}
-    }
-  }
+  const seller=await merchantAccount(request,env,body);
+  if(!seller) return json({error:'Accès réservé au commerçant.'},403);
+  const sellerId=seller.id;
   const title = (body.title || '').trim();
   if (!title) return json({ error: 'Titre requis.' }, 400);
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
-  const status = body.status === 'active' || body.status === 'published' ? 'active' : 'draft';
+  const status = 'draft';
   await ensureSchema(env);
   await env.DB.prepare(
     `INSERT INTO marketplace_products
